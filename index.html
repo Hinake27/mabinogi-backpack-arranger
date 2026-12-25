@@ -149,13 +149,13 @@
       <div class="pane-head"><strong>辨識與修正</strong><small id="detectSummary">0 件道具</small></div>
       <div class="side-scroll">
         <div class="section">
-          <div class="section-title"><strong>模型設定</strong><span id="confidenceText">信心 30%</span></div>
-          <label>辨識信心門檻<input id="confidence" type="range" min="10" max="90" value="30"></label>
+          <div class="section-title"><strong>模型設定</strong><span id="confidenceText">信心 50%</span></div>
+          <label>辨識信心門檻<input id="confidence" type="range" min="10" max="90" value="50"></label>
           <label class="check"><input id="enhance" type="checkbox"> 分區加強辨識</label>
           <div class="info">大圖漏掉小道具時可勾選，再按「重新辨識」。分區只補入信心至少 75% 的候選框，耗時較長，也可能增加誤框。</div>
           <label class="check"><input id="autoRegion" type="checkbox" checked> 自動排除背包外的介面與裝備</label>
           <div class="info" id="regionInfo">完整畫面也可以使用；工具會保留最大且符合格線的道具群組。</div>
-          <div class="info">數值越低越不容易漏掉道具，但可能增加錯框。一般建議從 <b>30%</b> 開始。</div>
+          <div class="info">數值越低越不容易漏掉道具，但可能增加錯框。一般建議從 <b>50%</b> 開始。</div>
         </div>
 
         <div class="section">
@@ -206,6 +206,7 @@
           <label>排列方式
             <select id="arrangeType">
               <option value="auto">自動最佳化</option>
+              <option value="space">保留最大矩形空位</option>
               <option value="compact">最緊密排列</option>
               <option value="holes">最少空洞</option>
               <option value="large">大型優先</option>
@@ -274,6 +275,7 @@
   </footer>
 </div>
 
+<script src="packing.js?v=1"></script>
 <script>
 (() => {
   "use strict";
@@ -283,7 +285,7 @@
   let image = new Image();
   let loadId=0, runId=0, modelPromise=null, edited=false, cached=null;
   const MODEL_SIZE = 640;
-  const MODEL_URL = "models/mabinogi_items.onnx";
+  const MODEL_URL = "models/mabinogi_items.onnx?v=epoch11";
   const RULER_LEFT = 34, RULER_TOP = 28;
   const palette = ["#35d4c7","#ffb84d","#5caeff","#ff7c92","#a98cff","#7ee081","#e8d35f","#f58e5b"];
   const state = {
@@ -293,7 +295,7 @@
     grid:{cols:10,rows:8,cellW:32,cellH:32,originX:0,originY:0}
   };
   const strategyNames={
-    auto:"自動最佳化",compact:"最緊密排列",holes:"最少空洞",large:"大型優先",
+    auto:"自動最佳化",space:"保留最大矩形空位",compact:"最緊密排列",holes:"最少空洞",large:"大型優先",
     small:"小型補縫",tall:"高物品優先",wide:"寬物品優先",same:"同尺寸分類",
     long:"長條集中",move:"最少移動",original:"保持原順序"
   };
@@ -336,7 +338,10 @@
     clearVariants();
     arrange();
   }
+  let pending=null;
   function clearVariants(){
+    if(pending)pending.terminate();
+    pending=null;
     state.variantKey="";
     state.variants=[];
     $("arrangementVariation").value=0;
@@ -1054,14 +1059,48 @@
       ...state.boxes.map(b=>`${b.gridX},${b.gridY},${b.gridW},${b.gridH}`)
     ].join("|");
     if(state.variantKey!==variantKey){
+      clearVariants();
       state.variantKey=variantKey;
       assignVisualGroups(groupIdentical,groupVisual,visualSimilarity);
       assignZoneGroups(zoneMode,visualSimilarity);
-      state.variants=generateLayoutVariants(requested,direction,groupSame,groupLong,groupIdentical,groupVisual,zoneMode);
+      const job={
+        grid:{...state.grid},
+        boxes:state.boxes.map(({gridX,gridY,gridW,gridH,visualGroup,visualRank,zoneGroup},index)=>
+          ({index,gridX,gridY,gridW,gridH,visualGroup,visualRank,zoneGroup})),
+        options:[requested,direction,groupSame,groupLong,groupIdentical,groupVisual,zoneMode]
+      };
+      state.layout=[];state.overflow=[];
+      $("arrangeHint").textContent="正在比較排列與可用空間…";
+      renderSource();renderResult();updateUI();
+      const finish=variants=>{
+        if(state.variantKey!==variantKey)return;
+        for(const v of variants){
+          for(const entry of v.layout)entry.box=state.boxes[entry.box];
+          v.overflow=v.overflow.map(i=>state.boxes[i]);
+        }
+        state.variants=variants;
+        arrange();
+      };
+      try{
+        const worker=new Worker("packing.js?v=1");
+        pending=worker;
+        const complete=variants=>{
+          if(pending!==worker)return;
+          worker.terminate();pending=null;
+          finish(variants||solvePacking(job));
+        };
+        worker.onmessage=e=>complete(e.data);
+        worker.onerror=e=>{e.preventDefault();complete(null)};
+        worker.postMessage(job);
+      }catch{
+        if(pending)pending.terminate();
+        pending=null;finish(solvePacking(job));
+      }
+      return;
     }
     const variants=state.variants;
-    let resultPack=pickVariation(variants,variation);
-    if(!resultPack)resultPack=packOriginalLayout();
+    if(!variants.length)return;
+    const resultPack=pickVariation(variants,variation);
     state.layout=resultPack.layout;state.overflow=resultPack.overflow;
     const totalArea=state.boxes.reduce((sum,b)=>sum+b.gridW*b.gridH,0);
     const capacity=state.grid.cols*state.grid.rows;
@@ -1070,201 +1109,28 @@
     }else if(state.overflow.length){
       $("arrangeHint").textContent="仍有 "+state.overflow.length+" 件無法放入，請確認道具尺寸、位置與背包格數。";
     }else if(resultPack.mode==="original-fallback"&&resultPack.variantCount>1){
-      $("arrangeHint").textContent=`排列 ${variation}%：保留目前位置；向右拖動可切換其他完整排列。`;
+      $("arrangeHint").textContent=`排列 ${variation}%：保留目前位置，可拖動查看其他完整排列。`;
     }else if(resultPack.mode==="original-fallback"){
-      $("arrangeHint").textContent="重新排列無法完整裝入，已自動改用原位置保底，確保不超出背包。";
+      $("arrangeHint").textContent="已保留目前位置。";
     }else{
       $("arrangeHint").textContent=`排列 ${variation}%：第 ${resultPack.variantIndex+1}／${resultPack.variantCount} 種完整配置`;
     }
+    if(resultPack.free?.area){
+      const {w,h}=resultPack.free;
+      $("arrangeHint").textContent+=" · 最大空位 "+w+" × "+h+" 格";
+    }
+    if(!state.overflow.length){
+      const moves=state.layout.filter(e=>e.x!==e.box.gridX||e.y!==e.box.gridY).length;
+      $("arrangeHint").textContent+=" · 需移動 "+moves+" 件";
+    }
     $("arrangeMode").textContent=resultPack.mode==="original-fallback"?"目前位置":requested==="auto"?`自動：${strategyNames[resultPack.mode]||"最佳解"}`:strategyNames[requested];
     renderSource();renderResult();updateUI();
-  }
-  function packLayout(mode,direction,groupSame,groupLong,groupIdentical,groupVisual,zoneMode){
-    const cols=state.grid.cols,rows=state.grid.rows;
-    const usableCols=cols,usableRows=rows;
-    const grid=Array.from({length:rows},()=>Array(cols).fill(false));
-    const ordered=sortBoxes(mode,groupSame,groupLong,groupIdentical,groupVisual,zoneMode);
-    return packOrdered(ordered,mode,direction,grid,usableCols,usableRows,zoneMode);
-  }
-  function packOrdered(ordered,mode,direction,grid,usableCols,usableRows,zoneMode="none"){
-    const layout=[],overflow=[];
-    for(const box of ordered){
-      const spots=findSpots(grid,box.gridW,box.gridH,direction);
-      if(!spots.length){overflow.push(box);continue}
-      const same=zoneMode==="none"?[]:layout.filter(entry=>entry.box.zoneGroup===box.zoneGroup);
-      let spot,lowest=Infinity;
-      for(const candidate of spots){
-        const score=spotScore(candidate,box,grid,mode,same);
-        if(score<lowest){lowest=score;spot=candidate}
-      }
-      fill(grid,spot.x,spot.y,box.gridW,box.gridH);
-      layout.push({box,x:spot.x,y:spot.y,w:box.gridW,h:box.gridH});
-    }
-    return{layout,overflow,mode,direction,zoneMode,score:scoreLayout(layout,overflow,grid,usableCols,usableRows,zoneMode)};
-  }
-  function spotScore(spot,box,grid,mode,same){
-    if(mode==="move")return moveDistance(spot,box);
-    let contacts=0;
-    for(let x=spot.x;x<spot.x+box.gridW;x++){
-      if(spot.y===0||grid[spot.y-1][x])contacts++;
-      if(spot.y+box.gridH===grid.length||grid[spot.y+box.gridH][x])contacts++;
-    }
-    for(let y=spot.y;y<spot.y+box.gridH;y++){
-      if(spot.x===0||grid[y][spot.x-1])contacts++;
-      if(spot.x+box.gridW===grid[0].length||grid[y][spot.x+box.gridW])contacts++;
-    }
-    let zoneDistance=0;
-    if(same.length){
-      zoneDistance=Infinity;
-      for(const entry of same)zoneDistance=Math.min(zoneDistance,
-        Math.abs((spot.x+box.gridW/2)-(entry.x+entry.w/2))+
-        Math.abs((spot.y+box.gridH/2)-(entry.y+entry.h/2)));
-    }
-    return zoneDistance*5000-contacts*1000+spot.y*grid[0].length+spot.x;
-  }
-  function generateLayoutVariants(requested,direction,groupSame,groupLong,groupIdentical,groupVisual,zoneMode){
-    const cols=state.grid.cols,rows=state.grid.rows,variants=[],seen=new Set;
-    const add=candidate=>{
-      if(candidate.overflow.length)return;
-      const key=candidate.layout
-        .map(e=>`${state.boxes.indexOf(e.box)}:${e.x},${e.y}`)
-        .sort().join("|");
-      if(seen.has(key))return;
-      seen.add(key);
-      candidate.movement=candidate.layout.reduce((sum,e)=>sum+moveDistance(e,e.box),0);
-      variants.push(candidate);
-    };
-    if(!state.boxes.length||state.boxes.some(b=>b.gridW>cols||b.gridH>rows)||
-       state.boxes.reduce((sum,b)=>sum+b.gridW*b.gridH,0)>cols*rows)return [];
-    const modes=requested==="auto"
-      ?["compact","holes","large","small","tall","wide","same","long","move","original"]
-      :[requested];
-    const directions=requested==="auto"?["tl","tr","bl","br"]:[direction];
-    for(const mode of modes)for(const dir of directions)add(packLayout(mode,dir,groupSame,groupLong,groupIdentical,groupVisual,zoneMode));
-    let seed=state.boxes.length*97+cols*31+rows*13+requested.length*19;
-    const random=()=>{seed=(seed*1664525+1013904223)>>>0;return seed/4294967296};
-    for(let attempt=0;attempt<240;attempt++){
-      const mode=modes[Math.floor(random()*modes.length)];
-      const dir=directions[Math.floor(random()*directions.length)];
-      const ordered=sortBoxes(mode,groupSame,groupLong,groupIdentical,groupVisual,zoneMode);
-      const swaps=1+Math.floor(random()*Math.max(1,Math.min(ordered.length,8)));
-      for(let s=0;s<swaps;s++){
-        const a=Math.floor(random()*ordered.length),b=Math.floor(random()*ordered.length);
-        [ordered[a],ordered[b]]=[ordered[b],ordered[a]];
-      }
-      const grid=Array.from({length:rows},()=>Array(cols).fill(false));
-      add(packOrdered(ordered,mode,dir,grid,cols,rows,zoneMode));
-    }
-    if(!variants.length){
-      const original=packOriginalLayout();
-      if(!original.overflow.length)add(original);
-    }
-    return variants.sort((a,b)=>{
-      if(requested==="move")return a.movement-b.movement||a.score-b.score;
-      if(requested==="auto")return a.score-b.score||a.movement-b.movement;
-      return a.score-b.score||a.movement-b.movement;
-    });
   }
   function pickVariation(variants,variation){
     if(!variants.length)return null;
     const index=Math.min(variants.length-1,Math.round((variation/100)*(variants.length-1)));
     return{...variants[index],variantIndex:index,variantCount:variants.length};
   }
-  function packOriginalLayout(){
-    const cols=state.grid.cols,rows=state.grid.rows,grid=Array.from({length:rows},()=>Array(cols).fill(false));
-    const layout=[],overflow=[];
-    for(const box of state.boxes){
-      const x=Math.round(box.gridX||0),y=Math.round(box.gridY||0);
-      if(x<0||y<0||x+box.gridW>cols||y+box.gridH>rows||!canPlace(grid,x,y,box.gridW,box.gridH)){
-        overflow.push(box);continue;
-      }
-      fill(grid,x,y,box.gridW,box.gridH);
-      layout.push({box,x,y,w:box.gridW,h:box.gridH});
-    }
-    return{layout,overflow,mode:"original-fallback",direction:"tl",score:scoreLayout(layout,overflow,grid,cols,rows)-1};
-  }
-  function sortBoxes(mode,groupSame,groupLong,groupIdentical,groupVisual,zoneMode){
-    const index=box=>state.boxes.indexOf(box);
-    const area=box=>box.gridW*box.gridH;
-    const aspect=box=>Math.max(box.gridW/box.gridH,box.gridH/box.gridW);
-    const comparators={
-      compact:(a,b)=>area(b)-area(a)||Math.max(b.gridW,b.gridH)-Math.max(a.gridW,a.gridH),
-      holes:(a,b)=>Math.max(b.gridW,b.gridH)-Math.max(a.gridW,a.gridH)||area(b)-area(a),
-      large:(a,b)=>area(b)-area(a),
-      small:(a,b)=>area(a)-area(b),
-      tall:(a,b)=>b.gridH-a.gridH||b.gridW-a.gridW,
-      wide:(a,b)=>b.gridW-a.gridW||b.gridH-a.gridH,
-      same:(a,b)=>area(b)-area(a)||b.gridW-a.gridW||b.gridH-a.gridH,
-      long:(a,b)=>aspect(b)-aspect(a)||area(b)-area(a),
-      move:(a,b)=>index(a)-index(b),
-      original:(a,b)=>index(a)-index(b)
-    };
-    return [...state.boxes].sort((a,b)=>{
-      if(zoneMode!=="none"){
-        const zoneDiff=(a.zoneGroup??9999)-(b.zoneGroup??9999);
-        if(zoneDiff)return zoneDiff;
-      }
-      if(groupIdentical||groupVisual){
-        const groupDiff=(a.visualGroup??9999)-(b.visualGroup??9999);
-        if(groupDiff)return groupDiff;
-        const visualRankDiff=(a.visualRank||0)-(b.visualRank||0);
-        if(Math.abs(visualRankDiff)>.001)return visualRankDiff;
-      }
-      if(groupLong){
-        const longDiff=(aspect(b)>=2?1:0)-(aspect(a)>=2?1:0);
-        if(longDiff)return longDiff;
-      }
-      if(groupSame){
-        const sizeA=`${a.gridW}x${a.gridH}`,sizeB=`${b.gridW}x${b.gridH}`;
-        if(sizeA!==sizeB)return area(b)-area(a)||sizeA.localeCompare(sizeB);
-      }
-      return(comparators[mode]||comparators.compact)(a,b)||index(a)-index(b);
-    });
-  }
-  function findSpots(grid,w,h,direction){
-    const rows=grid.length,cols=grid[0].length;
-    const xs=Array.from({length:Math.max(0,cols-w+1)},(_,i)=>i);
-    const ys=Array.from({length:Math.max(0,rows-h+1)},(_,i)=>i);
-    if(direction.includes("r"))xs.reverse();
-    if(direction.includes("b"))ys.reverse();
-    const spots=[];
-    for(const y of ys)for(const x of xs)if(canPlace(grid,x,y,w,h))spots.push({x,y});
-    return spots;
-  }
-  function moveDistance(spot,box){return Math.abs(spot.x-(box.gridX||0))+Math.abs(spot.y-(box.gridY||0))}
-  function scoreLayout(layout,overflow,grid,usableCols,usableRows,zoneMode="none"){
-    if(!layout.length)return overflow.length*1e9;
-    const minX=Math.min(...layout.map(e=>e.x)),minY=Math.min(...layout.map(e=>e.y));
-    const maxX=Math.max(...layout.map(e=>e.x+e.w)),maxY=Math.max(...layout.map(e=>e.y+e.h));
-    const bounds=(maxX-minX)*(maxY-minY);
-    const used=layout.reduce((sum,e)=>sum+e.w*e.h,0);
-    const holes=Math.max(0,bounds-used);
-    const movement=layout.reduce((sum,e)=>sum+moveDistance(e,e.box),0);
-    const edgeWaste=usableCols*usableRows-used;
-    let zoneSpread=0;
-    if(zoneMode!=="none"){
-      const groups=new Map();
-      layout.forEach(entry=>{
-        const key=entry.box.zoneGroup??-1;
-        if(!groups.has(key))groups.set(key,[]);
-        groups.get(key).push(entry);
-      });
-      for(const entries of groups.values()){
-        const gx1=Math.min(...entries.map(e=>e.x)),gy1=Math.min(...entries.map(e=>e.y));
-        const gx2=Math.max(...entries.map(e=>e.x+e.w)),gy2=Math.max(...entries.map(e=>e.y+e.h));
-        const groupArea=entries.reduce((sum,e)=>sum+e.w*e.h,0);
-        zoneSpread+=(gx2-gx1)*(gy2-gy1)-groupArea;
-      }
-    }
-    return overflow.length*1e9+zoneSpread*3e6+holes*1e5+bounds*1e3+edgeWaste*10+movement;
-  }
-  function directionName(value){return({tl:"左上",tr:"右上",bl:"左下",br:"右下"})[value]||"左上"}
-  function canPlace(grid,x,y,w,h){
-    for(let yy=y;yy<y+h;yy++)for(let xx=x;xx<x+w;xx++)if(grid[yy][xx])return false;
-    return true;
-  }
-  function fill(grid,x,y,w,h){for(let yy=y;yy<y+h;yy++)for(let xx=x;xx<x+w;xx++)grid[yy][xx]=true}
-
   function renderSource(){
     if(!image.naturalWidth)return;
     sctx.clearRect(0,0,source.width,source.height);
@@ -1423,6 +1289,7 @@
     if(!image.naturalWidth||source.inert)return;
     const p=point(e,source),index=hitSource(p);source.setPointerCapture(e.pointerId);state.start=p;
     if(p.x<0||p.y<0||p.x>image.naturalWidth||p.y>image.naturalHeight)return;
+    clearVariants();
     if(index>=0){state.selected=index;state.action="move";state.original={...state.boxes[index]}}
     else{
       const manual={x:p.x,y:p.y,w:1,h:1,confidence:0,manual:true,id:`manual-${Date.now()}`};
@@ -1441,7 +1308,7 @@
     box.gridW=Math.max(1,Math.round(box.w/state.grid.cellW));box.gridH=Math.max(1,Math.round(box.h/state.grid.cellH));
     renderSource();
   };
-  source.onpointerup=()=>{
+  source.onpointercancel=source.onpointerup=()=>{
     if(!state.action)return;
     const box=state.boxes[state.selected];
     if(box.w<5||box.h<5){
