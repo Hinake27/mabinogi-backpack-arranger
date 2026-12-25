@@ -151,6 +151,8 @@
         <div class="section">
           <div class="section-title"><strong>模型設定</strong><span id="confidenceText">信心 30%</span></div>
           <label>辨識信心門檻<input id="confidence" type="range" min="10" max="90" value="30"></label>
+          <label class="check"><input id="enhance" type="checkbox"> 分區加強辨識</label>
+          <div class="info">大圖漏掉小道具時可勾選，再按「重新辨識」。分區只補入信心至少 75% 的候選框，耗時較長，也可能增加誤框。</div>
           <label class="check"><input id="autoRegion" type="checkbox" checked> 自動排除背包外的介面與裝備</label>
           <div class="info" id="regionInfo">完整畫面也可以使用；工具會保留最大且符合格線的道具群組。</div>
           <div class="info">數值越低越不容易漏掉道具，但可能增加錯框。一般建議從 <b>30%</b> 開始。</div>
@@ -278,7 +280,8 @@
   const $ = id => document.getElementById(id);
   const source = $("sourceCanvas"), sctx = source.getContext("2d");
   const result = $("resultCanvas"), rctx = result.getContext("2d");
-  const image = new Image();
+  let image = new Image();
+  let loadId=0, runId=0, modelPromise=null, edited=false, cached=null;
   const MODEL_SIZE = 640;
   const MODEL_URL = "models/mabinogi_items.onnx";
   const RULER_LEFT = 34, RULER_TOP = 28;
@@ -308,7 +311,7 @@
   $("inferGridBtn").onclick = () => { inferGrid(); syncGridInputs(); updateFromGrid(); };
   $("confidence").oninput = () => $("confidenceText").textContent = `信心 ${$("confidence").value}%`;
   $("autoRegion").onchange = () => {
-    applyRegionFilter();
+    clearVariants();applyRegionFilter();
     state.selected=state.boxes.length?0:-1;
     inferGrid();syncGridInputs();computeVisualFeatures();updateFromGrid();
   };
@@ -330,11 +333,14 @@
     resetArrangementVariants();
   };
   function resetArrangementVariants(){
+    clearVariants();
+    arrange();
+  }
+  function clearVariants(){
     state.variantKey="";
     state.variants=[];
     $("arrangementVariation").value=0;
     $("variationText").textContent="0%";
-    arrange();
   }
   window.addEventListener("resize", fitSource);
   window.addEventListener("paste",event=>{
@@ -346,7 +352,11 @@
     loadImage(new File([blob],`剪貼簿截圖-${Date.now()}.${extension}`,{type:blob.type}));
   });
 
-  async function ensureModel(){
+  function ensureModel(){
+    if(!modelPromise)modelPromise=createModel().catch(error=>{modelPromise=null;throw error});
+    return modelPromise;
+  }
+  async function createModel(){
     if(state.session) return state.session;
     $("modelStatus").textContent = "正在載入模型…";
     try{
@@ -366,8 +376,18 @@
 
   function loadImage(file){
     const url = URL.createObjectURL(file);
-    image.onload = async () => {
+    const next=new Image(),id=++loadId;
+    next.onerror=()=>{
       URL.revokeObjectURL(url);
+      if(id===loadId)alert("圖片無法讀取，請選擇有效的截圖。");
+    };
+    next.onload = async () => {
+      URL.revokeObjectURL(url);
+      if(id!==loadId)return;
+      image=next;cached=null;edited=false;state.action=null;
+      clearVariants();
+      state.grid={cols:10,rows:8,cellW:32,cellH:32,originX:0,originY:0};
+      syncGridInputs();
       state.file=file;state.rawBoxes=[];state.boxes=[];state.excludedBoxes=[];state.layout=[];state.overflow=[];state.selected=-1;
       state.regionActive=false;state.region=null;
       source.width=image.naturalWidth+RULER_LEFT;source.height=image.naturalHeight+RULER_TOP;
@@ -379,7 +399,7 @@
       fitSource();renderSource();renderResult();updateUI();
       await detect();
     };
-    image.src=url;
+    next.src=url;
   }
 
   function fitSource(){
@@ -393,37 +413,69 @@
 
   async function detect(){
     if(!image.naturalWidth)return;
-    const button=$("detectBtn"),old=button.textContent;
-    button.disabled=true;button.innerHTML='<span class="spinner"></span> 辨識中';
+    if(edited&&!confirm("重新辨識會重設手動修正的道具框，確定繼續？"))return;
+    const button=$("detectBtn"),id=++runId,enhanced=$("enhance").checked;
+    button.disabled=true;button.textContent="辨識中…";
+    source.inert=true;
+    for(const key of ["enhance","autoRegion","itemW","itemH","deleteBtn","snapBtn"])$(key).disabled=true;
     try{
       const session=await ensureModel();
-      const {tensor,ratio,padX,padY}=prepareTensor();
-      const feeds={};feeds[session.inputNames[0]]=tensor;
-      const outputs=await session.run(feeds);
-      const output=outputs[session.outputNames[0]];
-      state.rawBoxes=decodeOutput(output,ratio,padX,padY,+$("confidence").value/100);
+      if(id!==runId)return;
+      if(!cached||cached.enhanced!==enhanced){
+        const W=image.naturalWidth,H=image.naturalHeight;
+        const crops=[{x:0,y:0,w:W,h:H}];
+        if(enhanced){
+          const w=Math.ceil(W*.6),h=Math.ceil(H*.6);
+          for(const y of [0,H-h])for(const x of [0,W-w])crops.push({x,y,w,h});
+        }
+        const candidates=[];
+        for(const crop of crops){
+          button.textContent="辨識中 "+(crops.indexOf(crop)+1)+"/"+crops.length;
+          await new Promise(resolve=>setTimeout(resolve,0));
+          if(id!==runId)return;
+          const {tensor,ratio,padX,padY}=prepareTensor(crop);
+          const outputs=await session.run({[session.inputNames[0]]:tensor});
+          if(id!==runId)return;
+          const tile=crop!==crops[0];
+          const boxes=decodeOutput(outputs[session.outputNames[0]],ratio,padX,padY,tile ? .75 :.1,crop);
+          candidates.push(...(tile?boxes.filter(hasDetail):boxes));
+        }
+        cached={enhanced,candidates:mergeBoxes(candidates)};
+      }
+      const threshold=+$("confidence").value/100;
+      state.rawBoxes=cached.candidates.filter(b=>b.confidence>=threshold).map(b=>({...b}));
+      edited=false;
+      clearVariants();
       applyRegionFilter();
       state.selected=state.boxes.length?0:-1;
       inferGrid();syncGridInputs();computeVisualFeatures();updateFromGrid();
-      $("gridAutoSummary").textContent=`${state.grid.cols} 欄 × ${state.grid.rows} 列`;
+      if(state.boxes.length)$("gridAutoSummary").textContent=`${state.grid.cols} 欄 × ${state.grid.rows} 列`;
       updateGridInfo();
       $("inferGridBtn").disabled=!state.boxes.length;
       $("arrangeBtn").disabled=!state.boxes.length;
     }catch(error){
-      alert(error.message);
+      if(id===runId){
+        $("gridAutoSummary").textContent="辨識失敗，可重新辨識";
+        alert(error.message);
+      }
     }finally{
-      button.disabled=false;button.textContent=old;
+      if(id===runId){
+        button.disabled=false;button.textContent="重新辨識";
+        source.inert=false;
+        for(const key of ["enhance","autoRegion","itemW","itemH","deleteBtn","snapBtn"])$(key).disabled=false;
+        updateSelection();
+      }
     }
   }
 
-  function prepareTensor(){
+  function prepareTensor(crop){
     const temp=document.createElement("canvas");temp.width=MODEL_SIZE;temp.height=MODEL_SIZE;
     const ctx=temp.getContext("2d",{willReadFrequently:true});
-    const ratio=Math.min(MODEL_SIZE/image.naturalWidth,MODEL_SIZE/image.naturalHeight);
-    const drawW=Math.round(image.naturalWidth*ratio),drawH=Math.round(image.naturalHeight*ratio);
+    const ratio=Math.min(MODEL_SIZE/crop.w,MODEL_SIZE/crop.h);
+    const drawW=Math.round(crop.w*ratio),drawH=Math.round(crop.h*ratio);
     const padX=(MODEL_SIZE-drawW)/2,padY=(MODEL_SIZE-drawH)/2;
     ctx.fillStyle="#727272";ctx.fillRect(0,0,MODEL_SIZE,MODEL_SIZE);
-    ctx.drawImage(image,padX,padY,drawW,drawH);
+    ctx.drawImage(image,crop.x,crop.y,crop.w,crop.h,padX,padY,drawW,drawH);
     const pixels=ctx.getImageData(0,0,MODEL_SIZE,MODEL_SIZE).data;
     const data=new Float32Array(3*MODEL_SIZE*MODEL_SIZE);
     const plane=MODEL_SIZE*MODEL_SIZE;
@@ -435,21 +487,52 @@
     return{tensor:new ort.Tensor("float32",data,[1,3,MODEL_SIZE,MODEL_SIZE]),ratio,padX,padY};
   }
 
-  function decodeOutput(output,ratio,padX,padY,threshold){
+  function decodeOutput(output,ratio,padX,padY,threshold,crop){
     const data=output.data,dims=output.dims;
     const count=dims[2]||8400,channels=dims[1]||5,candidates=[];
     for(let i=0;i<count;i++){
       const confidence=data[4*count+i];
       if(confidence<threshold)continue;
       const cx=data[i],cy=data[count+i],w=data[2*count+i],h=data[3*count+i];
-      const x=Math.max(0,(cx-w/2-padX)/ratio),y=Math.max(0,(cy-h/2-padY)/ratio);
-      const x2=Math.min(image.naturalWidth,(cx+w/2-padX)/ratio);
-      const y2=Math.min(image.naturalHeight,(cy+h/2-padY)/ratio);
-      if(x2-x>3&&y2-y>3)candidates.push({x,y,w:x2-x,h:y2-y,confidence,manual:false});
+      const left=(cx-w/2-padX)/ratio,top=(cy-h/2-padY)/ratio;
+      const right=(cx+w/2-padX)/ratio,bottom=(cy+h/2-padY)/ratio;
+      // Discard detections cut off by internal tile edges only.
+      const margin=3/ratio;
+      if((crop.x>0&&left<margin)||(crop.y>0&&top<margin)||
+         (crop.x+crop.w<image.naturalWidth&&right>crop.w-margin)||
+         (crop.y+crop.h<image.naturalHeight&&bottom>crop.h-margin))continue;
+      const x=crop.x+Math.max(0,left),y=crop.y+Math.max(0,top);
+      const x2=crop.x+Math.min(crop.w,right),y2=crop.y+Math.min(crop.h,bottom);
+      if(x2-x>3&&y2-y>3)candidates.push({x,y,w:x2-x,h:y2-y,confidence,manual:false,tile:crop.w!==image.naturalWidth||crop.h!==image.naturalHeight});
     }
+    return candidates;
+  }
+  // Sample inside the item so the border of an empty slot is ignored.
+  const sample=document.createElement("canvas");
+  sample.width=sample.height=16;
+  const sampleCtx=sample.getContext("2d",{willReadFrequently:true});
+  function hasDetail(box){
+    sampleCtx.clearRect(0,0,16,16);
+    sampleCtx.drawImage(image,box.x+box.w*.18,box.y+box.h*.18,box.w*.64,box.h*.64,0,0,16,16);
+    const pixels=sampleCtx.getImageData(0,0,16,16).data;
+    let sum=0,squares=0;
+    for(let i=0;i<pixels.length;i+=4){
+      const light=(pixels[i]+2*pixels[i+1]+pixels[i+2])/4;
+      sum+=light;squares+=light*light;
+    }
+    return squares/256-(sum/256)**2>100;
+  }
+  function mergeBoxes(candidates){
     candidates.sort((a,b)=>b.confidence-a.confidence);
     const kept=[];
-    for(const box of candidates)if(kept.every(other=>iou(box,other)<.5))kept.push(box);
+    for(const box of candidates)if(kept.every(other=>{
+      const overlap=iou(box,other);
+      if(overlap>=.5)return false;
+      if(!overlap||(!box.tile&&!other.tile))return true;
+      const area=box.w*box.h,otherArea=other.w*other.h;
+      const intersection=overlap*(area+otherArea)/(1+overlap);
+      return intersection<.8*Math.min(area,otherArea);
+    }))kept.push(box);
     return kept.sort((a,b)=>a.y-b.y||a.x-b.x).map((b,i)=>({...b,id:crypto.randomUUID?.()||`${Date.now()}-${i}`}));
   }
 
@@ -464,7 +547,16 @@
     state.regionActive=false;state.region=null;state.excludedBoxes=[];
     if(!$("autoRegion").checked||raw.length<4){
       state.boxes=[...raw];
-      $("regionInfo").textContent=raw.length?"已保留全部辨識框。":"等待辨識圖片。";
+      $("regionInfo").textContent=raw.length?"已保留全部辨識框。":state.file?"未偵測到道具。":"等待辨識圖片。";
+      return;
+    }
+    // A tightly cropped bag can contain disconnected groups of items.
+    const spanX=Math.max(...raw.map(b=>b.x+b.w))-Math.min(...raw.map(b=>b.x));
+    const spanY=Math.max(...raw.map(b=>b.y+b.h))-Math.min(...raw.map(b=>b.y));
+    if(spanX>=image.naturalWidth*.7&&spanY>=image.naturalHeight*.7&&
+       Math.max(image.naturalWidth,image.naturalHeight)<=MODEL_SIZE){
+      state.boxes=[...raw];
+      $("regionInfo").textContent="道具分布涵蓋大部分圖片，已保留分散的道具框。";
       return;
     }
     const cellW=estimateCell(raw.map(box=>box.w),image.naturalWidth);
@@ -499,7 +591,7 @@
     const kept=raw.filter(box=>{
       const cx=box.x+box.w/2,cy=box.y+box.h/2;
       const inside=cx>=minX-margin&&cx<=maxX+margin&&cy>=minY-margin&&cy<=maxY+margin;
-      return inside&&gridAlignmentError(box,phaseX,phaseY,cellW,cellH)<=.32;
+      return box.manual||box.sizeLocked||inside&&gridAlignmentError(box,phaseX,phaseY,cellW,cellH)<=.32;
     });
     if(kept.length<3||kept.length<raw.length*.45){
       state.boxes=[...raw];
@@ -863,7 +955,7 @@
     for(const key of ["cols","rows","cellW","cellH","originX","originY"])$(key).value=state.grid[key];
   }
   function readGridInputs(){
-    state.grid.cols=Math.max(1,+$("cols").value||1);state.grid.rows=Math.max(1,+$("rows").value||1);
+    state.grid.cols=Math.min(+$("cols").max,Math.max(1,Math.round(+$("cols").value)||1));state.grid.rows=Math.min(+$("rows").max,Math.max(1,Math.round(+$("rows").value)||1));
     state.grid.cellW=Math.max(4,+$("cellW").value||4);state.grid.cellH=Math.max(4,+$("cellH").value||4);
     state.grid.originX=Math.max(0,+$("originX").value||0);state.grid.originY=Math.max(0,+$("originY").value||0);
   }
@@ -941,6 +1033,15 @@
 
   function arrange(){
     readGridInputs();
+    $("inferGridBtn").disabled=$("arrangeBtn").disabled=!state.boxes.length;
+    if(!state.boxes.length){
+      $("arrangeMode").textContent="—";
+      state.layout=[];state.overflow=[];clearVariants();
+      $("arrangeHint").textContent="沒有可排列的道具。";
+      $("gridAutoSummary").textContent="尚未取得格線";
+      $("gridAutoInfo").textContent="可降低信心門檻重新辨識，或直接在原圖拖曳補框。";
+      renderSource();renderResult();updateUI();return;
+    }
     const requested=$("arrangeType").value;
     const direction=$("arrangeDirection").value;
     const variation=+$("arrangementVariation").value||0;
@@ -966,6 +1067,8 @@
     const capacity=state.grid.cols*state.grid.rows;
     if(totalArea>capacity){
       $("arrangeHint").textContent=`道具共 ${totalArea} 格，但背包只有 ${capacity} 格；請檢查錯誤格數。`;
+    }else if(state.overflow.length){
+      $("arrangeHint").textContent="仍有 "+state.overflow.length+" 件無法放入，請確認道具尺寸、位置與背包格數。";
     }else if(resultPack.mode==="original-fallback"&&resultPack.variantCount>1){
       $("arrangeHint").textContent=`排列 ${variation}%：保留目前位置；向右拖動可切換其他完整排列。`;
     }else if(resultPack.mode==="original-fallback"){
@@ -988,13 +1091,18 @@
     for(const box of ordered){
       const spots=findSpots(grid,box.gridW,box.gridH,direction);
       if(!spots.length){overflow.push(box);continue}
-      const spot=spots.sort((a,b)=>spotScore(a,box,grid,mode,layout,zoneMode)-spotScore(b,box,grid,mode,layout,zoneMode))[0];
+      const same=zoneMode==="none"?[]:layout.filter(entry=>entry.box.zoneGroup===box.zoneGroup);
+      let spot,lowest=Infinity;
+      for(const candidate of spots){
+        const score=spotScore(candidate,box,grid,mode,same);
+        if(score<lowest){lowest=score;spot=candidate}
+      }
       fill(grid,spot.x,spot.y,box.gridW,box.gridH);
       layout.push({box,x:spot.x,y:spot.y,w:box.gridW,h:box.gridH});
     }
     return{layout,overflow,mode,direction,zoneMode,score:scoreLayout(layout,overflow,grid,usableCols,usableRows,zoneMode)};
   }
-  function spotScore(spot,box,grid,mode,layout,zoneMode){
+  function spotScore(spot,box,grid,mode,same){
     if(mode==="move")return moveDistance(spot,box);
     let contacts=0;
     for(let x=spot.x;x<spot.x+box.gridW;x++){
@@ -1006,14 +1114,11 @@
       if(spot.x+box.gridW===grid[0].length||grid[y][spot.x+box.gridW])contacts++;
     }
     let zoneDistance=0;
-    if(zoneMode!=="none"){
-      const same=layout.filter(entry=>entry.box.zoneGroup===box.zoneGroup);
-      if(same.length){
-        zoneDistance=Math.min(...same.map(entry=>
-          Math.abs((spot.x+box.gridW/2)-(entry.x+entry.w/2))+
-          Math.abs((spot.y+box.gridH/2)-(entry.y+entry.h/2))
-        ));
-      }
+    if(same.length){
+      zoneDistance=Infinity;
+      for(const entry of same)zoneDistance=Math.min(zoneDistance,
+        Math.abs((spot.x+box.gridW/2)-(entry.x+entry.w/2))+
+        Math.abs((spot.y+box.gridH/2)-(entry.y+entry.h/2)));
     }
     return zoneDistance*5000-contacts*1000+spot.y*grid[0].length+spot.x;
   }
@@ -1029,6 +1134,8 @@
       candidate.movement=candidate.layout.reduce((sum,e)=>sum+moveDistance(e,e.box),0);
       variants.push(candidate);
     };
+    if(!state.boxes.length||state.boxes.some(b=>b.gridW>cols||b.gridH>rows)||
+       state.boxes.reduce((sum,b)=>sum+b.gridW*b.gridH,0)>cols*rows)return [];
     const modes=requested==="auto"
       ?["compact","holes","large","small","tall","wide","same","long","move","original"]
       :[requested];
@@ -1313,7 +1420,7 @@
     return -1;
   }
   source.onpointerdown=e=>{
-    if(!image.naturalWidth)return;
+    if(!image.naturalWidth||source.inert)return;
     const p=point(e,source),index=hitSource(p);source.setPointerCapture(e.pointerId);state.start=p;
     if(p.x<0||p.y<0||p.x>image.naturalWidth||p.y>image.naturalHeight)return;
     if(index>=0){state.selected=index;state.action="move";state.original={...state.boxes[index]}}
@@ -1337,7 +1444,11 @@
   source.onpointerup=()=>{
     if(!state.action)return;
     const box=state.boxes[state.selected];
-    if(box.w<5||box.h<5){state.boxes.splice(state.selected,1);state.selected=-1}
+    if(box.w<5||box.h<5){
+      state.boxes.splice(state.selected,1);state.rawBoxes=state.rawBoxes.filter(b=>b!==box);state.selected=-1;
+    }else{
+      edited=true;box.sizeLocked=true;computeVisualFeatures();clearVariants();
+    }
     state.action=null;arrange();
   };
   result.onclick=e=>{
@@ -1348,8 +1459,8 @@
 
   function applySelectedSize(){
     const box=state.boxes[state.selected];if(!box)return;
-    box.gridW=Math.max(1,+$("itemW").value||1);box.gridH=Math.max(1,+$("itemH").value||1);
-    box.sizeLocked=true;
+    box.gridW=Math.min(+$("itemW").max,Math.max(1,Math.round(+$("itemW").value)||1));box.gridH=Math.min(+$("itemH").max,Math.max(1,Math.round(+$("itemH").value)||1));
+    edited=true;box.sizeLocked=true;
     box.w=box.gridW*state.grid.cellW;box.h=box.gridH*state.grid.cellH;arrange();
   }
   function snapSelected(){
@@ -1357,11 +1468,12 @@
     box.gridX=Math.max(0,Math.round((box.x-state.grid.originX)/state.grid.cellW));
     box.gridY=Math.max(0,Math.round((box.y-state.grid.originY)/state.grid.cellH));
     box.x=state.grid.originX+box.gridX*state.grid.cellW;box.y=state.grid.originY+box.gridY*state.grid.cellH;
-    box.sizeLocked=true;
+    edited=true;box.sizeLocked=true;
     box.w=box.gridW*state.grid.cellW;box.h=box.gridH*state.grid.cellH;arrange();
   }
   function deleteSelected(){
     if(state.selected<0)return;
+    edited=true;clearVariants();
     const [removed]=state.boxes.splice(state.selected,1);
     state.rawBoxes=state.rawBoxes.filter(box=>box!==removed);
     state.selected=Math.min(state.selected,state.boxes.length-1);arrange();
