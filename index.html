@@ -160,6 +160,8 @@
 
         <div class="section">
           <div class="section-title"><strong>自動格數</strong><span id="gridAutoSummary">等待圖片</span></div>
+          <div class="info" id="audit" role="status" hidden></div>
+          <label class="check"><input id="showMissed" type="checkbox" checked> 紅框標示疑似漏判格</label>
           <div class="info" id="gridAutoInfo">上傳圖片後會自動辨識道具、推測背包大小並計算每件道具占用格數。</div>
           <details>
             <summary>進階手動修正（通常不需要）</summary>
@@ -255,7 +257,7 @@
         <div class="result-shell">
           <div class="result-summary">
             <span>背包 <b id="bagSize">10 × 8</b></span>
-            <span>使用 <b id="usedCells">0 / 80</b> 格</span>
+            <span>已排列 <b id="usedCells">0 / 80</b> 格</span>
             <span>未放入 <b id="overflowCount">0</b> 件</span>
           </div>
           <canvas id="resultCanvas" width="420" height="336"></canvas>
@@ -389,7 +391,7 @@
     next.onload = async () => {
       URL.revokeObjectURL(url);
       if(id!==loadId)return;
-      image=next;cached=null;edited=false;state.action=null;
+      audit=null;image=next;cached=null;edited=false;state.action=null;
       clearVariants();
       state.grid={cols:10,rows:8,cellW:32,cellH:32,originX:0,originY:0};
       syncGridInputs();
@@ -1040,6 +1042,7 @@
     readGridInputs();
     $("inferGridBtn").disabled=$("arrangeBtn").disabled=!state.boxes.length;
     if(!state.boxes.length){
+      audit=null;
       $("arrangeMode").textContent="—";
       state.layout=[];state.overflow=[];clearVariants();
       $("arrangeHint").textContent="沒有可排列的道具。";
@@ -1061,6 +1064,7 @@
     if(state.variantKey!==variantKey){
       clearVariants();
       state.variantKey=variantKey;
+      audit=auditGrid();
       assignVisualGroups(groupIdentical,groupVisual,visualSimilarity);
       assignZoneGroups(zoneMode,visualSimilarity);
       const job={
@@ -1131,6 +1135,66 @@
     const index=Math.min(variants.length-1,Math.round((variation/100)*(variants.length-1)));
     return{...variants[index],variantIndex:index,variantCount:variants.length};
   }
+  // Inspect unmarked pixels of the original screenshot, never the annotated canvas.
+  let audit=null;
+  $("showMissed").onchange=renderSource;
+  function auditGrid(){
+    const g=state.grid,cols=g.cols,rows=g.rows;
+    const covered=new Uint8Array(cols*rows),missed=[];
+    let overlap=0,outside=0,total=0;
+    for(const b of state.boxes){
+      total+=b.gridW*b.gridH;
+      for(let y=b.gridY;y<b.gridY+b.gridH;y++)for(let x=b.gridX;x<b.gridX+b.gridW;x++){
+        if(x<0||x>=cols||y<0||y>=rows){outside++;continue}
+        if(covered[y*cols+x])overlap++;
+        covered[y*cols+x]=1;
+      }
+    }
+    const cells=[];
+    for(let i=0;i<covered.length;i++){
+      if(covered[i])continue;
+      const x=i%cols,y=Math.floor(i/cols);
+      const left=g.originX+x*g.cellW,top=g.originY+y*g.cellH;
+      if(left<-.2*g.cellW||top<-.2*g.cellH||left+.85*g.cellW>image.naturalWidth||top+.85*g.cellH>image.naturalHeight)continue;
+      // Exclude grid lines and small spillovers from neighbouring items.
+      sampleCtx.clearRect(0,0,16,16);
+      sampleCtx.drawImage(image,left+.18*g.cellW,top+.16*g.cellH,.64*g.cellW,.43*g.cellH,0,0,16,16);
+      const pixels=sampleCtx.getImageData(0,0,16,16).data;
+      const mean=[0,0,0],sq=[0,0,0];
+      for(let j=0;j<pixels.length;j+=4)for(let c=0;c<3;c++){
+        const value=pixels[j+c];
+        mean[c]+=value/256;sq[c]+=value*value/256;
+      }
+      const contrast=Math.sqrt(Math.max(0,...sq.map((v,c)=>v-mean[c]**2)));
+      cells.push({x,y,mean,contrast});
+    }
+    const flat=cells.filter(c=>c.contrast<9);
+    const background=flat.length>=3?[0,1,2].map(k=>flat.map(c=>c.mean[k]).sort((a,b)=>a-b)[Math.floor(flat.length/2)]):null;
+    for(const cell of cells){
+      const delta=background?Math.max(...cell.mean.map((v,k)=>Math.abs(v-background[k]))):0;
+      if(cell.contrast>=23||(cell.contrast>=12&&delta>=30))missed.push(cell);
+    }
+    return {total,overlap,outside,missed,occupied:total-overlap-outside};
+  }
+  function showAudit(used){
+    const panel=$("audit");
+    panel.hidden=!audit;
+    if(!audit)return;
+    const {occupied,total,overlap,outside,missed}=audit;
+    const waiting=!state.variants.length&&state.boxes.length;
+    const lines=["原圖框選 "+occupied+" 格 · "+(waiting?"排列中":"已排列 "+used+" 格")];
+    if(overlap)lines.push("原圖重疊 "+overlap+" 格");
+    if(outside)lines.push("框選超出背包 "+outside+" 格");
+    if(!waiting&&(used!==total||used!==occupied))lines.push("格數不符，請檢查道具尺寸和未放入項目。");
+    if(missed.length){
+      lines.push("疑似漏判 "+missed.length+" 格（未計入）");
+      lines.push(missed.slice(0,6).map(c=>"第 "+(c.x+1)+" 欄 "+(c.y+1)+" 列").join("、")+(missed.length>6?"…":""));
+      lines.push("確認後在原圖拖曳補框，或降低門檻重新辨識。");
+    }
+    panel.style.color=missed.length||overlap||outside||(!waiting&&used!==total)?"#ffbd9d":"";
+    panel.style.whiteSpace="pre-line";
+    panel.textContent=lines.join("\n");
+  }
   function renderSource(){
     if(!image.naturalWidth)return;
     sctx.clearRect(0,0,source.width,source.height);
@@ -1150,6 +1214,17 @@
       sctx.fillStyle=selected?varColor("amber"):color;sctx.fillRect(box.x,box.y-17/state.scale,tw,17/state.scale);
       sctx.fillStyle="#061119";sctx.fillText(label,box.x+4/state.scale,box.y-4/state.scale);
     });
+    if(audit&&$("showMissed").checked&&!state.action){
+      const g=state.grid;
+      sctx.strokeStyle="#ff354c";sctx.fillStyle="rgba(255,35,59,.16)";
+      sctx.lineWidth=Math.min(3/state.scale,Math.min(g.cellW,g.cellH)/6);
+      const pad=sctx.lineWidth/2;
+      for(const cell of audit.missed){
+        const x=g.originX+cell.x*g.cellW,y=g.originY+cell.y*g.cellH;
+        sctx.fillRect(x,y,g.cellW,g.cellH);
+        sctx.strokeRect(x+pad,y+pad,g.cellW-2*pad,g.cellH-2*pad);
+      }
+    }
     sctx.restore();
     drawRulers(sctx);
   }
@@ -1249,6 +1324,7 @@
     $("largeCount").textContent=state.boxes.filter(b=>(b.gridW||1)*(b.gridH||1)>1).length;
     $("bagSize").textContent=`${state.grid.cols} × ${state.grid.rows}`;
     const used=state.layout.reduce((sum,e)=>sum+e.w*e.h,0);
+    showAudit(used);
     $("usedCells").textContent=`${used} / ${state.grid.cols*state.grid.rows}`;
     $("overflowCount").textContent=state.overflow.length;
     updateItemList();updateSelection();
@@ -1289,7 +1365,7 @@
     if(!image.naturalWidth||source.inert)return;
     const p=point(e,source),index=hitSource(p);source.setPointerCapture(e.pointerId);state.start=p;
     if(p.x<0||p.y<0||p.x>image.naturalWidth||p.y>image.naturalHeight)return;
-    clearVariants();
+    clearVariants();audit=null;
     if(index>=0){state.selected=index;state.action="move";state.original={...state.boxes[index]}}
     else{
       const manual={x:p.x,y:p.y,w:1,h:1,confidence:0,manual:true,id:`manual-${Date.now()}`};
